@@ -122,6 +122,10 @@ type cosignImageVerifier interface {
 	VerifyAttestationSignature(context.Context, *imagedataloader.ImageData, *v1beta1.Attestation, *v1beta1.Attestor) error
 }
 
+type cosignAttestationPayloadVerifier interface {
+	VerifyAttestationSignatureWithPayload(context.Context, *imagedataloader.ImageData, *v1beta1.Attestation, *v1beta1.Attestor) ([]byte, error)
+}
+
 // notaryImageVerifier exists only so tests can swap in a fake verifier;
 // production always uses *notary.Verifier.
 type notaryImageVerifier interface {
@@ -643,7 +647,7 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 			return 0, errors.New("notary verifier only supports oci 1.1 referrers as attestations")
 		}
 		f.logger.V(4).Info("verifying attestation signature", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", attestorType(attestor))
-		verified, err := f.verifyAttestation(ctx, img, &attest, attestor)
+		verified, intotoPayload, err := f.verifyAttestation(ctx, img, &attest, attestor)
 		fellBackForAttestor := false
 		f.traceDigestStep(image, img, attestor.Name, err)
 		if err != nil && mode.indexFallback {
@@ -651,11 +655,13 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 			// platform image, not ones other checks verified on it before.
 			var mu sync.Mutex
 			childReferrers := map[*imagedataloader.ImageData][]gcrv1.Descriptor{}
+			childIntotoPayloads := map[*imagedataloader.ImageData][]byte{}
 			children, attempted, childErr := f.verifyIndexChildren(ctx, img, attestor.Name, func(ctx context.Context, child *imagedataloader.ImageData) error {
-				referrers, err := f.verifyAttestation(ctx, child, &attest, attestor)
+				referrers, payload, err := f.verifyAttestation(ctx, child, &attest, attestor)
 				if err == nil {
 					mu.Lock()
 					childReferrers[child] = referrers
+					childIntotoPayloads[child] = payload
 					mu.Unlock()
 				}
 				return err
@@ -668,10 +674,12 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 					// is built from the first platform image's referrers or payload.
 					if !fellBack {
 						if attest.IsInToto() {
-							payload, payloadErr := children[0].GetPayload(attest)
-							if payloadErr == nil {
+							fallbackPayloads = intotoPayloadsFromBytes(childIntotoPayloads[children[0]], attest)
+							payload, payloadErr := decodeIntotoPayload(childIntotoPayloads[children[0]])
+							if payloadErr != nil {
+								f.logger.Error(payloadErr, "failed to capture verified platform in-toto payload", "image", image, "attestation", attestation)
+							} else {
 								f.storeVerifiedIntoto(key, payload)
-								fallbackPayloads = intotoPayloadsFromVerifiedPayload(f.verifiedPayloads[key], attest)
 							}
 						}
 					}
@@ -691,7 +699,7 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 			f.logger.V(4).Info("attestation signature verified", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", attestorType(attestor))
 			verifiedReferrers = append(verifiedReferrers, verified...)
 			if attest.IsInToto() && !fellBackForAttestor {
-				payload, payloadErr := img.GetPayload(attest)
+				payload, payloadErr := decodeIntotoPayload(intotoPayload)
 				if payloadErr != nil {
 					f.logger.Error(payloadErr, "failed to capture verified in-toto payload", "image", image, "attestation", attestation)
 				} else {
@@ -758,6 +766,24 @@ func intotoPayloadsFromVerifiedPayload(verified verifiedAttestationPayload, atte
 		return nil
 	}
 	return map[string][]byte{attest.InToto.Type: b}
+}
+
+func intotoPayloadsFromBytes(data []byte, attest v1beta1.Attestation) map[string][]byte {
+	if !attest.IsInToto() || attest.InToto == nil || len(data) == 0 {
+		return nil
+	}
+	return map[string][]byte{attest.InToto.Type: slices.Clone(data)}
+}
+
+func decodeIntotoPayload(data []byte) (any, error) {
+	if len(data) == 0 {
+		return nil, errors.New("verified in-toto payload is empty")
+	}
+	var payload any
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return nil, fmt.Errorf("failed to decode verified in-toto payload: %w", err)
+	}
+	return payload, nil
 }
 
 // verifiedReferrersPayload caches the descriptors of the referrers Notary
@@ -958,9 +984,13 @@ func (f *IvFuncs) verifySignature(ctx context.Context, img *imagedataloader.Imag
 
 // verifyAttestation verifies attest on img with a cosign or notary attestor.
 // For notary it returns the referrers it verified.
-func (f *IvFuncs) verifyAttestation(ctx context.Context, img *imagedataloader.ImageData, attest *v1beta1.Attestation, attestor v1beta1.Attestor) ([]gcrv1.Descriptor, error) {
+func (f *IvFuncs) verifyAttestation(ctx context.Context, img *imagedataloader.ImageData, attest *v1beta1.Attestation, attestor v1beta1.Attestor) ([]gcrv1.Descriptor, []byte, error) {
 	if attestor.IsCosign() {
-		return nil, f.cosignVerifier.VerifyAttestationSignature(ctx, img, attest, &attestor)
+		if verifier, ok := f.cosignVerifier.(cosignAttestationPayloadVerifier); ok {
+			payload, err := verifier.VerifyAttestationSignatureWithPayload(ctx, img, attest, &attestor)
+			return nil, payload, err
+		}
+		return nil, nil, f.cosignVerifier.VerifyAttestationSignature(ctx, img, attest, &attestor)
 	}
 	if attestor.IsNotary() {
 		var certs, tsaCerts string
@@ -970,9 +1000,10 @@ func (f *IvFuncs) verifyAttestation(ctx context.Context, img *imagedataloader.Im
 		if attestor.Notary.TSACerts != nil {
 			tsaCerts = attestor.Notary.TSACerts.Value
 		}
-		return f.notaryVerifier.VerifyAttestationSignature(ctx, img, attest.Referrer.Type, certs, tsaCerts)
+		referrers, err := f.notaryVerifier.VerifyAttestationSignature(ctx, img, attest.Referrer.Type, certs, tsaCerts)
+		return referrers, nil, err
 	}
-	return nil, errors.New("unsupported attestor")
+	return nil, nil, errors.New("unsupported attestor")
 }
 
 // record records the result of a check of image, which resolved to the digest

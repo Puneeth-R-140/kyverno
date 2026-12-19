@@ -103,20 +103,25 @@ type fakeCosignAttestations struct {
 	calls      int
 }
 
-func (f *fakeCosignAttestations) VerifyAttestationSignature(_ context.Context, img *imagedataloader.ImageData, attest *v1beta1.Attestation, attestor *v1beta1.Attestor) error {
+func (f *fakeCosignAttestations) VerifyAttestationSignature(ctx context.Context, img *imagedataloader.ImageData, attest *v1beta1.Attestation, attestor *v1beta1.Attestor) error {
+	_, err := f.VerifyAttestationSignatureWithPayload(ctx, img, attest, attestor)
+	return err
+}
+
+func (f *fakeCosignAttestations) VerifyAttestationSignatureWithPayload(_ context.Context, img *imagedataloader.ImageData, attest *v1beta1.Attestation, attestor *v1beta1.Attestor) ([]byte, error) {
 	f.mu.Lock()
 	f.calls++
 	predicate, ok := f.predicates[img.Digest]
 	f.mu.Unlock()
 	if by, set := predicate["by"]; !ok || (set && by != attestor.Name) {
-		return errors.New("no matching attestations")
+		return nil, errors.New("no matching attestations")
 	}
 	data, err := json.Marshal(predicate)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	img.AddVerifiedIntotoPayloads(attest.InToto.Type, data)
-	return nil
+	return data, nil
 }
 
 // attest gives the image desc describes a verified attestation with predicate.

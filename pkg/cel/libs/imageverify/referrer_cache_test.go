@@ -27,9 +27,12 @@ import (
 	ggcrtypes "github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	imageverifycache "github.com/kyverno/kyverno/pkg/image/verification/cache"
+	"github.com/kyverno/kyverno/test/integration/framework/imagetest"
 	"github.com/kyverno/sdk/extensions/imagedataloader"
+	"github.com/sigstore/sigstore-go/pkg/sign"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protojson"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -66,6 +69,20 @@ func (n *attestorPayloadNotary) VerifyAttestationSignature(_ context.Context, im
 		}
 	}
 	return nil, errors.New("no referrer for attestor")
+}
+
+type countingCosignPayloadVerifier struct {
+	cosignImageVerifier
+	calls int
+}
+
+func (v *countingCosignPayloadVerifier) VerifyAttestationSignatureWithPayload(ctx context.Context, image *imagedataloader.ImageData, attest *v1beta1.Attestation, attestor *v1beta1.Attestor) ([]byte, error) {
+	v.calls++
+	verifier, ok := v.cosignImageVerifier.(cosignAttestationPayloadVerifier)
+	if !ok {
+		return nil, errors.New("cosign verifier does not expose the verified payload")
+	}
+	return verifier.VerifyAttestationSignatureWithPayload(ctx, image, attest, attestor)
 }
 
 func (n *fakeNotary) VerifyAttestationSignature(_ context.Context, img *imagedataloader.ImageData, referrerType, _, _ string) ([]gcrv1.Descriptor, error) {
@@ -240,6 +257,110 @@ func Test_impl_extracts_same_type_referrers_per_attestation_on_cache_miss_and_hi
 	assert.Equal(t, want, admit(), "cache miss")
 	assert.Equal(t, want, admit(), "cache hit")
 	assert.Equal(t, 2, verifier.calls, "cache hits must not reverify either attestation")
+}
+
+func Test_impl_extracts_same_type_intoto_per_attestation_on_cache_miss_and_hit(t *testing.T) {
+	t.Parallel()
+	it, internalKey := newCosignBundleTest(t)
+	vendorKey, err := sign.NewEphemeralKeypair(nil)
+	require.NoError(t, err)
+
+	newKeyAttestor := func(name string, key *sign.EphemeralKeypair) v1beta1.Attestor {
+		publicKey, err := key.GetPublicKeyPem()
+		require.NoError(t, err)
+		return v1beta1.Attestor{
+			Name: name,
+			Cosign: &v1beta1.Cosign{
+				Key:   &v1beta1.Key{Data: publicKey},
+				CTLog: &v1beta1.CTLog{InsecureIgnoreTlog: true},
+			},
+		}
+	}
+	attestors := []v1beta1.Attestor{
+		newKeyAttestor("internal", internalKey),
+		newKeyAttestor("vendor", vendorKey),
+	}
+	attestations := []v1beta1.Attestation{
+		{Name: "sbom-internal", InToto: &v1beta1.InToto{Type: bundleTestPredicateType}},
+		{Name: "sbom-vendor", InToto: &v1beta1.InToto{Type: bundleTestPredicateType}},
+	}
+	policy := it.base.policy.(*v1beta1.ImageValidatingPolicy).DeepCopy()
+	policy.Spec.Attestors = attestors
+	policy.Spec.Attestations = attestations
+	it.base.policy = policy
+	it.base.attestationList = attestationMap(policy)
+	it.attestors = attestors
+	verifier := &countingCosignPayloadVerifier{cosignImageVerifier: it.base.cosignVerifier}
+	it.base.cosignVerifier = verifier
+
+	subject := it.indexDescriptor(t)
+	attachTimestampedBundle(t, it, subject, subject, internalKey, "internal-document", "2026-01-01T00:00:00Z")
+	attachTimestampedBundle(t, it, subject, subject, vendorKey, "vendor-document", "2026-02-01T00:00:00Z")
+
+	cache, err := imageverifycache.New(
+		imageverifycache.WithMaxSize(0),
+		imageverifycache.WithTTLDuration(0),
+	)
+	require.NoError(t, err)
+	attestationNames := []string{"sbom-internal", "sbom-vendor"}
+
+	verifyAndExtract := func(f *IvFuncs) map[string]string {
+		for i, attestationName := range attestationNames {
+			count := f.verify_image_attestations_string_string_stringarray(
+				f.NativeToValue(it.image),
+				f.NativeToValue(attestationName),
+				f.NativeToValue([]v1beta1.Attestor{attestors[i]}),
+			)
+			require.Equal(t, int64(1), count.Value(), "verify %s", attestationName)
+		}
+		documents := make(map[string]string, len(attestationNames))
+		for _, attestationName := range attestationNames {
+			payload := f.payload_string_string(f.NativeToValue(it.image), f.NativeToValue(attestationName))
+			require.False(t, types.IsError(payload), "extract %s: %v", attestationName, payload)
+			document, ok := predicateArch(t, payload.Value()).(string)
+			require.True(t, ok, "expected string document for %s", attestationName)
+			documents[attestationName] = document
+		}
+		return documents
+	}
+	want := map[string]string{
+		"sbom-internal": "internal-document",
+		"sbom-vendor":   "vendor-document",
+	}
+
+	miss := it.runtimeWithCache(t, cache)
+	assert.Equal(t, want, verifyAndExtract(miss), "cache miss")
+	require.Equal(t, 2, verifier.calls)
+
+	hit := it.runtimeWithCache(t, cache)
+	assert.Equal(t, want, verifyAndExtract(hit), "cache hit")
+	assert.Equal(t, 2, verifier.calls, "cache hits must not reverify either attestation")
+}
+
+func attachTimestampedBundle(t *testing.T, it *indexTest, target, subject gcrv1.Descriptor, key *sign.EphemeralKeypair, document, timestamp string) {
+	t.Helper()
+	statement, err := json.Marshal(map[string]any{
+		"_type":         "https://in-toto.io/Statement/v1",
+		"predicateType": bundleTestPredicateType,
+		"subject": []any{
+			map[string]any{
+				"name":   "subject",
+				"digest": map[string]string{"sha256": subject.Digest.Hex},
+			},
+		},
+		"predicate": map[string]any{
+			"arch": document,
+			"metadata": map[string]string{
+				"scanFinishedOn": timestamp,
+			},
+		},
+	})
+	require.NoError(t, err)
+	bundle, err := sign.Bundle(&sign.DSSEData{Data: statement, PayloadType: "application/vnd.in-toto+json"}, key, sign.BundleOptions{})
+	require.NoError(t, err)
+	raw, err := protojson.Marshal(bundle)
+	require.NoError(t, err)
+	imagetest.PushReferrer(t, it.repo, target, raw, imagetest.BundleMediaType, imagetest.BundleMediaType)
 }
 
 func Test_impl_verify_referrer_attestation_degraded_cache_entry_reverifies(t *testing.T) {

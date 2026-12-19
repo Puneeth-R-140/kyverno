@@ -418,11 +418,19 @@ func (v *Verifier) VerifyImageSignature(ctx context.Context, image *imagedataloa
 }
 
 func (v *Verifier) VerifyAttestationSignature(ctx context.Context, image *imagedataloader.ImageData, attestation *policiesv1beta1.Attestation, attestor *policiesv1beta1.Attestor) error {
+	_, err := v.VerifyAttestationSignatureWithPayload(ctx, image, attestation, attestor)
+	return err
+}
+
+// VerifyAttestationSignatureWithPayload verifies an attestation and returns the
+// selected payload for this attestor before it is merged with other attestors'
+// candidates stored for the same image and predicate type.
+func (v *Verifier) VerifyAttestationSignatureWithPayload(ctx context.Context, image *imagedataloader.ImageData, attestation *policiesv1beta1.Attestation, attestor *policiesv1beta1.Attestor) ([]byte, error) {
 	if attestation.InToto == nil {
-		return fmt.Errorf("cosgin verifier only supports intoto referrers as attestations")
+		return nil, fmt.Errorf("cosgin verifier only supports intoto referrers as attestations")
 	}
 	if attestor.Cosign == nil {
-		return fmt.Errorf("cosign verifier only supports cosign attestor")
+		return nil, fmt.Errorf("cosign verifier only supports cosign attestor")
 	}
 
 	logger := v.log.WithValues("image", image.Image, "digest", image.Digest, "attestation", attestation.Name, "attestor", attestor.Name)
@@ -432,7 +440,7 @@ func (v *Verifier) VerifyAttestationSignature(ctx context.Context, image *imaged
 	if err != nil {
 		err := errors.Wrapf(err, "failed to build cosign verification opts")
 		logger.Error(err, "image verification failed")
-		return err
+		return nil, err
 	}
 
 	// Attestations always use IntotoSubjectClaimVerifier
@@ -451,11 +459,11 @@ func (v *Verifier) VerifyAttestationSignature(ctx context.Context, image *imaged
 	if err != nil {
 		err := errors.Wrapf(err, "failed to verify cosign signatures")
 		logger.Error(err, "image verification failed")
-		return err
+		return nil, err
 	} else if !verified {
 		err := fmt.Errorf("cosign bundle verification failed")
 		logger.Error(err, "image verification failed")
-		return err
+		return nil, err
 	}
 
 	// Drop signatures whose certificate lacks a required extension before their
@@ -464,7 +472,7 @@ func (v *Verifier) VerifyAttestationSignature(ctx context.Context, image *imaged
 		sigs, verifiedBundles, verifiedResults, err = filterByExtensions(sigs, verifiedBundles, verifiedResults, required)
 		if err != nil {
 			logger.Error(err, "image verification failed")
-			return err
+			return nil, err
 		}
 	}
 
@@ -473,7 +481,7 @@ func (v *Verifier) VerifyAttestationSignature(ctx context.Context, image *imaged
 	for i, s := range sigs {
 		payload, gotType, err := attestationToPayloadJSON(attestation.InToto.Type, s)
 		if err != nil {
-			return fmt.Errorf("converting to consumable policy validation: %w", err)
+			return nil, fmt.Errorf("converting to consumable policy validation: %w", err)
 		}
 		checkedTypes = append(checkedTypes, gotType)
 		if len(payload) == 0 {
@@ -503,14 +511,18 @@ func (v *Verifier) VerifyAttestationSignature(ctx context.Context, image *imaged
 	if len(candidatesByPredicate) == 0 {
 		err := fmt.Errorf("required predicate type %s not found, found %v", attestation.InToto.Type, checkedTypes)
 		logger.Error(err, "image verification failed")
-		return err
+		return nil, err
 	}
 
+	var attestorPayload []byte
 	for pType, candidates := range candidatesByPredicate {
 		chosen, err := selectNewestAttestation(candidates, pType)
 		if err != nil {
 			logger.Error(err, "image verification failed to select newest attestation")
-			return err
+			return nil, err
+		}
+		if pType == attestation.InToto.Type {
+			attestorPayload = bytes.Clone(chosen.payload)
 		}
 
 		store := v.candidateStore(ctx, image)
@@ -527,7 +539,7 @@ func (v *Verifier) VerifyAttestationSignature(ctx context.Context, image *imaged
 			merged, err := selectNewestAttestation([]verifiedCandidate{prev, chosen}, pType)
 			if err != nil {
 				logger.Error(err, "image verification failed to merge newest attestation across attestors")
-				return err
+				return nil, err
 			}
 			chosen = merged
 		}
@@ -536,7 +548,7 @@ func (v *Verifier) VerifyAttestationSignature(ctx context.Context, image *imaged
 		image.AddVerifiedIntotoPayloads(chosen.predicateType, chosen.payload)
 	}
 
-	return nil
+	return attestorPayload, nil
 }
 
 func toAnnotationsOpt(annotations map[string]string) map[string]interface{} {
