@@ -2,6 +2,7 @@ package cosign
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"runtime"
 	"strings"
@@ -349,7 +350,7 @@ func Test_V3Bundle_MultipleAttestors_PreservesNewestAcrossEvaluationOrder(t *tes
 		require.NotNil(t, store)
 		for i := 0; i < 600; i++ {
 			fakeImg := &imagedataloader.ImageData{}
-			store.Set(fakeImg, pType, verifiedCandidate{
+			store.Set(fakeImg, attestation.Name, pType, verifiedCandidate{
 				payload:       []byte(`{"version":"fake"}`),
 				predicateType: pType,
 			})
@@ -366,4 +367,68 @@ func Test_V3Bundle_MultipleAttestors_PreservesNewestAcrossEvaluationOrder(t *tes
 		require.True(t, ok)
 		assert.Equal(t, "new", pred["version"], "newest attestation should remain selected even after >512 images are evaluated")
 	}
+}
+
+func Test_V3Bundle_CandidateStoreSeparatesSameTypeAttestations(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		aTimestamp string
+		bTimestamp string
+	}{
+		{
+			name:       "attestation A is newer",
+			aTimestamp: "2026-02-01T00:00:00Z",
+			bTimestamp: "2026-01-01T00:00:00Z",
+		},
+		{
+			name:       "attestation B is newer",
+			aTimestamp: "2026-01-01T00:00:00Z",
+			bTimestamp: "2026-02-01T00:00:00Z",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, _ := newBundleRegistry(t)
+			subject := pushSubject(t, repo, "subject")
+			pType := "https://example.com/same-type-attestations"
+			bundleA, pubA := signV3BundleWithPredicate(t, subject.Digest.Hex, pType, fmt.Sprintf(`{"metadata":{"scanFinishedOn":%q},"version":"A"}`, tc.aTimestamp))
+			bundleB, pubB := signV3BundleWithPredicate(t, subject.Digest.Hex, pType, fmt.Sprintf(`{"metadata":{"scanFinishedOn":%q},"version":"B"}`, tc.bTimestamp))
+			pushReferrer(t, repo, subject, bundleA, testBundleMediaType, testBundleMediaType)
+			pushReferrer(t, repo, subject, bundleB, testBundleMediaType, testBundleMediaType)
+
+			attestationA := &v1beta1.Attestation{Name: "attestation-a", InToto: &v1beta1.InToto{Type: pType}}
+			attestationB := &v1beta1.Attestation{Name: "attestation-b", InToto: &v1beta1.InToto{Type: pType}}
+			attestorA := &v1beta1.Attestor{Name: "attestor-a", Cosign: keyAttestorFor(pubA)}
+			attestorB := &v1beta1.Attestor{Name: "attestor-b", Cosign: keyAttestorFor(pubB)}
+			img := fetchTestImage(t, repo.Tag("subject").String())
+			ctx := WithCandidateStore(context.Background())
+			v := NewVerifier(nil, logr.Discard())
+
+			payloadA, err := v.VerifyAttestationSignatureWithPayload(ctx, img, attestationA, attestorA)
+			require.NoError(t, err)
+			assert.Equal(t, "A", predicateVersion(t, payloadA))
+
+			payloadB, err := v.VerifyAttestationSignatureWithPayload(ctx, img, attestationB, attestorB)
+			require.NoError(t, err)
+			assert.Equal(t, "B", predicateVersion(t, payloadB))
+
+			store := CandidateStoreFromContext(ctx)
+			candidateA, ok := store.Get(img, attestationA.Name, pType)
+			require.True(t, ok)
+			assert.Equal(t, "A", predicateVersion(t, candidateA.payload))
+			candidateB, ok := store.Get(img, attestationB.Name, pType)
+			require.True(t, ok)
+			assert.Equal(t, "B", predicateVersion(t, candidateB.payload))
+		})
+	}
+}
+
+func predicateVersion(t *testing.T, payload []byte) string {
+	t.Helper()
+	var statement map[string]any
+	require.NoError(t, json.Unmarshal(payload, &statement))
+	predicate, ok := statement["predicate"].(map[string]any)
+	require.True(t, ok)
+	version, ok := predicate["version"].(string)
+	require.True(t, ok)
+	return version
 }

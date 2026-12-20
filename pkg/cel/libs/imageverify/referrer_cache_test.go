@@ -261,6 +261,30 @@ func Test_impl_extracts_same_type_referrers_per_attestation_on_cache_miss_and_hi
 
 func Test_impl_extracts_same_type_intoto_per_attestation_on_cache_miss_and_hit(t *testing.T) {
 	t.Parallel()
+	for _, tc := range []struct {
+		name              string
+		internalTimestamp string
+		vendorTimestamp   string
+	}{
+		{
+			name:              "internal newer",
+			internalTimestamp: "2026-02-01T00:00:00Z",
+			vendorTimestamp:   "2026-01-01T00:00:00Z",
+		},
+		{
+			name:              "vendor newer",
+			internalTimestamp: "2026-01-01T00:00:00Z",
+			vendorTimestamp:   "2026-02-01T00:00:00Z",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			testSameTypeIntotoPerAttestationOnCacheMissAndHit(t, tc.internalTimestamp, tc.vendorTimestamp)
+		})
+	}
+}
+
+func testSameTypeIntotoPerAttestationOnCacheMissAndHit(t *testing.T, internalTimestamp, vendorTimestamp string) {
 	it, internalKey := newCosignBundleTest(t)
 	vendorKey, err := sign.NewEphemeralKeypair(nil)
 	require.NoError(t, err)
@@ -294,8 +318,8 @@ func Test_impl_extracts_same_type_intoto_per_attestation_on_cache_miss_and_hit(t
 	it.base.cosignVerifier = verifier
 
 	subject := it.indexDescriptor(t)
-	attachTimestampedBundle(t, it, subject, subject, internalKey, "internal-document", "2026-01-01T00:00:00Z")
-	attachTimestampedBundle(t, it, subject, subject, vendorKey, "vendor-document", "2026-02-01T00:00:00Z")
+	attachTimestampedBundle(t, it, subject, subject, internalKey, "internal-document", internalTimestamp)
+	attachTimestampedBundle(t, it, subject, subject, vendorKey, "vendor-document", vendorTimestamp)
 
 	cache, err := imageverifycache.New(
 		imageverifycache.WithMaxSize(0),

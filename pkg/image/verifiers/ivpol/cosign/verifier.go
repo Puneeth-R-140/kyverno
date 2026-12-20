@@ -32,19 +32,20 @@ import (
 
 type candidateStoreKey struct{}
 
-// CandidateStore stores verified attestation candidates keyed by ImageData and predicate type.
+// CandidateStore stores verified attestation candidates keyed by ImageData,
+// attestation name, and predicate type.
 type CandidateStore struct {
 	mu         sync.Mutex
-	candidates map[*imagedataloader.ImageData]map[string]verifiedCandidate
+	candidates map[*imagedataloader.ImageData]map[string]map[string]verifiedCandidate
 }
 
 func NewCandidateStore() *CandidateStore {
 	return &CandidateStore{
-		candidates: make(map[*imagedataloader.ImageData]map[string]verifiedCandidate),
+		candidates: make(map[*imagedataloader.ImageData]map[string]map[string]verifiedCandidate),
 	}
 }
 
-func (s *CandidateStore) Get(image *imagedataloader.ImageData, predicateType string) (verifiedCandidate, bool) {
+func (s *CandidateStore) Get(image *imagedataloader.ImageData, attestationName, predicateType string) (verifiedCandidate, bool) {
 	if s == nil || image == nil {
 		return verifiedCandidate{}, false
 	}
@@ -53,26 +54,31 @@ func (s *CandidateStore) Get(image *imagedataloader.ImageData, predicateType str
 	if s.candidates == nil {
 		return verifiedCandidate{}, false
 	}
-	if preds, ok := s.candidates[image]; ok {
-		c, ok := preds[predicateType]
-		return c, ok
+	if attestations, ok := s.candidates[image]; ok {
+		if preds, ok := attestations[attestationName]; ok {
+			c, ok := preds[predicateType]
+			return c, ok
+		}
 	}
 	return verifiedCandidate{}, false
 }
 
-func (s *CandidateStore) Set(image *imagedataloader.ImageData, predicateType string, candidate verifiedCandidate) {
+func (s *CandidateStore) Set(image *imagedataloader.ImageData, attestationName, predicateType string, candidate verifiedCandidate) {
 	if s == nil || image == nil {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.candidates == nil {
-		s.candidates = make(map[*imagedataloader.ImageData]map[string]verifiedCandidate)
+		s.candidates = make(map[*imagedataloader.ImageData]map[string]map[string]verifiedCandidate)
 	}
 	if s.candidates[image] == nil {
-		s.candidates[image] = make(map[string]verifiedCandidate)
+		s.candidates[image] = make(map[string]map[string]verifiedCandidate)
 	}
-	s.candidates[image][predicateType] = candidate
+	if s.candidates[image][attestationName] == nil {
+		s.candidates[image][attestationName] = make(map[string]verifiedCandidate)
+	}
+	s.candidates[image][attestationName][predicateType] = candidate
 }
 
 func (s *CandidateStore) Delete(image *imagedataloader.ImageData) {
@@ -514,26 +520,26 @@ func (v *Verifier) VerifyAttestationSignatureWithPayload(ctx context.Context, im
 		return nil, err
 	}
 
-	var attestorPayload []byte
+	var attestationPayload []byte
 	for pType, candidates := range candidatesByPredicate {
 		chosen, err := selectNewestAttestation(candidates, pType)
 		if err != nil {
 			logger.Error(err, "image verification failed to select newest attestation")
 			return nil, err
 		}
-		if pType == attestation.InToto.Type {
-			attestorPayload = bytes.Clone(chosen.payload)
-		}
 
 		store := v.candidateStore(ctx, image)
-		if prev, ok := store.Get(image, pType); ok {
+		if prev, ok := store.Get(image, attestation.Name, pType); ok {
 			if bytes.Equal(prev.payload, chosen.payload) {
 				// Byte-identical payload already stored across attestors/evaluations;
 				// preserve whichever candidate has verified timestamps.
 				if (!prev.hasBundle && chosen.hasBundle) || (!prev.hasStatement && chosen.hasStatement) {
-					store.Set(image, pType, chosen)
+					store.Set(image, attestation.Name, pType, chosen)
 				}
 				image.AddVerifiedIntotoPayloads(chosen.predicateType, chosen.payload)
+				if pType == attestation.InToto.Type {
+					attestationPayload = bytes.Clone(prev.payload)
+				}
 				continue
 			}
 			merged, err := selectNewestAttestation([]verifiedCandidate{prev, chosen}, pType)
@@ -543,12 +549,15 @@ func (v *Verifier) VerifyAttestationSignatureWithPayload(ctx context.Context, im
 			}
 			chosen = merged
 		}
-		store.Set(image, pType, chosen)
+		store.Set(image, attestation.Name, pType, chosen)
 
 		image.AddVerifiedIntotoPayloads(chosen.predicateType, chosen.payload)
+		if pType == attestation.InToto.Type {
+			attestationPayload = bytes.Clone(chosen.payload)
+		}
 	}
 
-	return attestorPayload, nil
+	return attestationPayload, nil
 }
 
 func toAnnotationsOpt(annotations map[string]string) map[string]interface{} {

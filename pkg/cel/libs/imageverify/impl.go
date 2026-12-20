@@ -654,9 +654,9 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 	var failures []negDiag
 	var verifiedReferrers []gcrv1.Descriptor
 	fellBack := false
-	// fallbackPayloads is the in-toto payload of the first platform image, set by
-	// the first attestor that falls back. It is kept off the index's ImageData,
-	// which stores payloads by type, not by attestation.
+	// fallbackPayloads is the newest in-toto payload from the first platform
+	// image across the attestors that fell back. It is kept off the index's
+	// ImageData, which stores payloads by type, not by attestation.
 	var fallbackPayloads map[string][]byte
 	for _, attestor := range attestors {
 		if !attestor.IsCosign() && !attestor.IsNotary() {
@@ -691,15 +691,14 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 					// The index's ImageData is left alone: extractPayload() refuses
 					// a payload verified on the platform images, and the cache entry
 					// is built from the first platform image's referrers or payload.
-					if !fellBack {
-						if attest.IsInToto() {
-							fallbackPayloads = intotoPayloadsFromBytes(childIntotoPayloads[children[0]], attest)
-							payload, payloadErr := decodeIntotoPayload(childIntotoPayloads[children[0]])
-							if payloadErr != nil {
-								f.logger.Error(payloadErr, "failed to capture verified platform in-toto payload", "image", image, "attestation", attestation)
-							} else {
-								f.storeVerifiedIntoto(key, payload)
-							}
+					if attest.IsInToto() {
+						payloadBytes := childIntotoPayloads[children[0]]
+						payload, payloadErr := decodeIntotoPayload(payloadBytes)
+						if payloadErr != nil {
+							f.logger.Error(payloadErr, "failed to capture verified platform in-toto payload", "image", image, "attestation", attestation)
+						} else {
+							fallbackPayloads = intotoPayloadsFromBytes(payloadBytes, attest)
+							f.storeVerifiedIntoto(key, payload)
 						}
 					}
 					verified, err, fellBack = slices.Clone(childReferrers[children[0]]), nil, true

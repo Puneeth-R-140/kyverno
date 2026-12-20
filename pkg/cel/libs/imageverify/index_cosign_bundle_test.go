@@ -114,3 +114,65 @@ func Test_cosign_bundle_attestation_fallback(t *testing.T) {
 		})
 	}
 }
+
+func Test_cosign_bundle_fallback_payload_uses_newest_attestor_for_each_arch(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		newer   string
+		reverse bool
+	}{
+		{name: "attestor A is newer", newer: "a"},
+		{name: "attestor B is newer", newer: "b", reverse: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			it, keyA := newCosignBundleTest(t)
+			keyB, err := sign.NewEphemeralKeypair(nil)
+			require.NoError(t, err)
+			publicKeyB, err := keyB.GetPublicKeyPem()
+			require.NoError(t, err)
+
+			attestorA := it.attestors[0]
+			attestorA.Name = "attestor-a"
+			attestorB := v1beta1.Attestor{
+				Name: "attestor-b",
+				Cosign: &v1beta1.Cosign{
+					Key:   &v1beta1.Key{Data: publicKeyB},
+					CTLog: &v1beta1.CTLog{InsecureIgnoreTlog: true},
+				},
+			}
+			attestors := []v1beta1.Attestor{attestorA, attestorB}
+			if tc.reverse {
+				attestors[0], attestors[1] = attestors[1], attestors[0]
+			}
+			policy := it.base.policy.(*v1beta1.ImageValidatingPolicy).DeepCopy()
+			policy.Spec.Attestors = attestors
+			it.base.policy = policy
+			it.base.attestationList = attestationMap(policy)
+			it.attestors = attestors
+
+			timestampA, timestampB := "2026-01-01T00:00:00Z", "2026-02-01T00:00:00Z"
+			if tc.newer == "a" {
+				timestampA, timestampB = timestampB, timestampA
+			}
+			for i, child := range it.children {
+				arch := []string{"amd64", "arm64"}[i]
+				subject := child
+				attachTimestampedBundle(t, it, child, subject, keyA, "a-"+arch, timestampA)
+				attachTimestampedBundle(t, it, child, subject, keyB, "b-"+arch, timestampB)
+			}
+
+			f := it.runtime(t, true)
+			count := f.verify_image_attestations_string_string_stringarray(
+				f.NativeToValue(it.image),
+				f.NativeToValue("sbom"),
+				f.NativeToValue(attestors),
+			)
+			require.Equal(t, int64(2), count.Value())
+			wantPrefix := tc.newer + "-"
+			for _, arch := range []string{"amd64", "arm64"} {
+				assert.Equal(t, wantPrefix+arch, predicateArch(t, it.payloadForArch(f, arch)), arch)
+			}
+		})
+	}
+}
